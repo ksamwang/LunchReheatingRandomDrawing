@@ -1,0 +1,215 @@
+import importlib
+import os
+import sqlite3
+import sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from fastapi.testclient import TestClient
+
+
+def make_client(tmp_path):
+    os.environ.pop("LUNCH_TEST_MODE", None)
+    os.environ.pop("TEST_DATABASE_PATH", None)
+    os.environ["DATABASE_PATH"] = str(tmp_path / "test.db")
+    os.environ["DRAW_START"] = "00:00"
+    os.environ["DRAW_END"] = "23:59"
+    sys.modules.pop("app", None)
+    module = importlib.import_module("app")
+    return TestClient(module.app), module
+
+
+def test_repeated_draws_from_same_ip_and_daily_reset(tmp_path):
+    client, module = make_client(tmp_path)
+    module.now_local = lambda: datetime(2026, 9, 5, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert client.post("/api/participants", data={"name": "小葵"}).status_code == 201
+    assert client.post("/api/participants", data={"name": "阿澈"}).status_code == 201
+    assert client.post("/api/participants", data={"name": "小葵"}).status_code == 409
+
+    result = client.post("/api/draw")
+    assert result.status_code == 200
+    first_winner = result.json()["winner"]["name"]
+    assert result.json()["winner"]["rank"] == 1
+    second_result = client.post("/api/draw")
+    assert second_result.status_code == 200
+    assert second_result.json()["winner"]["rank"] == 2
+    assert second_result.json()["winner"]["name"] != first_winner
+    assert client.post("/api/draw").status_code == 409
+
+    state = client.get("/api/state").json()
+    assert state["drawn"] == 2
+    assert state["remaining"] == 0
+
+    # The pool and IP allowance reset automatically on the next calendar day.
+    module.now_local = lambda: datetime(2026, 9, 6, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    next_day = client.get("/api/state").json()
+    assert next_day["drawn"] == 0
+    assert next_day["remaining"] == 2
+    assert client.post("/api/draw").status_code == 200
+    assert client.post("/api/draw").status_code == 200
+
+
+def seed_history(module, names, days):
+    with sqlite3.connect(module.DB_PATH) as connection:
+        for name in names:
+            connection.execute(
+                "INSERT INTO participants(name, created_at) VALUES (?, ?)",
+                (name, "2026-09-01T10:00:00+08:00"),
+            )
+        ids = dict(connection.execute("SELECT name, id FROM participants"))
+        for day, order in days:
+            for name in order:
+                connection.execute(
+                    "INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (?, ?, ?, ?)",
+                    (ids[name], "test", day, f"{day}T12:00:00+08:00"),
+                )
+
+
+def test_first_last_restrictions_and_random_completion(tmp_path):
+    client, module = make_client(tmp_path)
+    module.now_local = lambda: datetime(2026, 9, 5, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    seed_history(module, ["甲", "乙", "丙"], [
+        ("2026-09-03", ["甲", "乙", "丙"]),
+        ("2026-09-04", ["甲", "乙", "丙"]),
+    ])
+    winners = [client.post("/api/draw").json()["winner"]["name"] for _ in range(3)]
+    assert winners[0] != "甲"
+    assert winners[-1] != "丙"
+    assert len(set(winners)) == 3
+
+
+def test_late_join_conflict_requires_explicit_current_override(tmp_path):
+    client, module = make_client(tmp_path)
+    module.now_local = lambda: datetime(2026, 9, 5, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    seed_history(module, ["甲", "乙"], [
+        ("2026-09-03", ["甲", "乙"]),
+        ("2026-09-04", ["甲", "乙"]),
+    ])
+    assert client.post("/api/draw").json()["winner"]["name"] == "乙"
+    assert client.post("/api/draw").json()["winner"]["name"] == "甲"
+    # Newcomer has no historical restriction, and joins the current round.
+    assert client.post("/api/participants", data={"name": "新同事"}).status_code == 201
+    assert client.post("/api/draw").json()["winner"]["name"] == "新同事"
+
+    # On the next day, a single remaining previously-last participant conflicts.
+    module.now_local = lambda: datetime(2026, 9, 6, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    with sqlite3.connect(module.DB_PATH) as connection:
+        connection.execute("DELETE FROM draws WHERE draw_date = '2026-09-05'")
+        connection.executemany(
+            "INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (?, 'test', '2026-09-05', '2026-09-05T12:00:00+08:00')",
+            [(2,), (3,), (1,)],
+        )
+    # Two recorded completed days have 甲 as last.
+    with sqlite3.connect(module.DB_PATH) as connection:
+        connection.execute("DELETE FROM draws WHERE draw_date = '2026-09-04'")
+        connection.executemany(
+            "INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (?, 'test', '2026-09-04', '2026-09-04T12:00:00+08:00')",
+            [(2,), (1,)],
+        )
+        # Newcomer joined after this earlier day's closing time.
+        connection.execute("UPDATE participants SET created_at = '2026-09-05T12:00:00+08:00' WHERE name = '新同事'")
+        connection.executemany(
+            "INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (?, 'test', '2026-09-06', '2026-09-06T12:00:00+08:00')",
+            [(2,), (3,)],
+        )
+    conflict = client.post('/api/draw')
+    assert conflict.status_code == 409
+    detail = conflict.json()['detail']
+    assert detail['code'] == 'ranking_constraint_conflict'
+    assert client.get('/api/state').json()['remaining'] == 1
+    assert client.post('/api/draw', data={'override_token': 'stale'}).status_code == 409
+    result = client.post('/api/draw', data={'override_token': detail['override_token']})
+    assert result.status_code == 200
+    assert result.json()['winner']['name'] == '甲'
+
+
+def test_incomplete_days_and_dates_outside_window_are_not_counted(tmp_path):
+    client, module = make_client(tmp_path)
+    module.now_local = lambda: datetime(2026, 9, 10, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    seed_history(module, ["甲", "乙"], [
+        ("2026-09-04", ["乙", "甲"]),  # Older than the six-day window.
+        ("2026-09-08", ["甲", "乙"]),
+        ("2026-09-09", ["甲"]),  # Not all participants were drawn.
+    ])
+    with module.db() as connection:
+        blocked_first, blocked_last = module.recent_restrictions(connection, module.now_local())
+    assert blocked_first == {1}
+    assert blocked_last == {2}
+    assert client.get('/api/state').json()['remaining'] == 2
+
+
+def test_six_day_window_includes_today_and_five_previous_dates(tmp_path):
+    client, module = make_client(tmp_path)
+    module.now_local = lambda: datetime(2026, 9, 10, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    seed_history(module, ["甲", "乙"], [("2026-09-05", ["甲", "乙"])])
+    with module.db() as connection:
+        first, last = module.recent_restrictions(connection, module.now_local())
+    assert first == {1}
+    assert last == {2}
+    module.now_local = lambda: datetime(2026, 9, 11, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    with module.db() as connection:
+        first, last = module.recent_restrictions(connection, module.now_local())
+    assert first == set()
+    assert last == set()
+
+
+def test_weights_use_relative_positions_and_neutral_newcomers(tmp_path):
+    client, module = make_client(tmp_path)
+    module.now_local = lambda: datetime(2026, 9, 5, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    seed_history(module, ["甲", "乙", "丙"], [
+        ("2026-09-03", ["甲", "乙", "丙"]),
+        ("2026-09-04", ["丙", "乙", "甲"]),
+    ])
+    assert client.post('/api/participants', data={'name': '新人'}).status_code == 201
+    with module.db() as connection:
+        appearances = module.recent_appearances(connection, module.now_local())
+        candidates = connection.execute('SELECT id, name FROM participants ORDER BY id').fetchall()
+    weights = dict(zip([row['name'] for row in candidates], module.history_weights(candidates, appearances)))
+    assert weights == {'甲': 1.5, '乙': 1.5, '丙': 1.5, '新人': 1.5}
+    assert module.history_weights([{'id': 1}, {'id': 2}, {'id': 3}, {'id': 4}], {
+        1: [(True, False, 0.0)],
+        2: [(False, False, 0.5)],
+        3: [(False, True, 1.0)],
+    }) == [1.0, 1.5, 2.0, 1.5]
+
+
+def test_draw_uses_weights_only_for_eligible_candidates(tmp_path, monkeypatch):
+    client, module = make_client(tmp_path)
+    module.now_local = lambda: datetime(2026, 9, 5, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    seed_history(module, ["甲", "乙", "丙", "丁"], [
+        ("2026-09-04", ["甲", "乙", "丙", "丁"]),
+    ])
+    calls = []
+    class FakeRandom:
+        def choices(self, candidates, weights, k):
+            calls.append(([row['name'] for row in candidates], weights, k))
+            return [candidates[0]]
+    monkeypatch.setattr(module.random, 'SystemRandom', FakeRandom)
+    result = client.post('/api/draw')
+    assert result.status_code == 200
+    names, weights, count = calls[0]
+    assert dict(zip(names, weights)) == {'乙': 1 + 1/3, '丙': 1 + 2/3, '丁': 2.0}  # 甲 was first last time.
+    assert count == 1
+
+
+def test_test_mode_copies_and_resets_without_touching_formal_data(tmp_path):
+    client, module = make_client(tmp_path)
+    module.now_local = lambda: datetime(2026, 9, 5, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert client.post('/api/participants', data={'name': '甲'}).status_code == 201
+    assert client.post('/api/draw').status_code == 200
+    assert client.post('/api/test/reset-today').status_code == 404
+    formal_path = module.DB_PATH
+
+    os.environ['LUNCH_TEST_MODE'] = 'true'
+    os.environ['TEST_DATABASE_PATH'] = str(tmp_path / 'isolated.db')
+    sys.modules.pop('app', None)
+    test_module = importlib.import_module('app')
+    test_module.now_local = module.now_local
+    test_client = TestClient(test_module.app)
+    assert test_client.get('/api/state').json()['drawn'] == 1
+    assert test_client.post('/api/test/reset-today').json()['state']['remaining'] == 1
+    assert test_client.post('/api/draw').status_code == 200
+    assert test_client.post('/api/test/reset-today').status_code == 200
+    assert test_client.post('/api/draw').status_code == 200
+    with sqlite3.connect(formal_path) as connection:
+        assert connection.execute('SELECT COUNT(*) FROM draws').fetchone()[0] == 1

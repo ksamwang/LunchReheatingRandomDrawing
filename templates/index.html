@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffe853">
+  <title>午餐热力番｜今天谁先吃上饭？</title>
+  <link rel="icon" href="{{ url_for('static', path='favicon.svg') }}" type="image/svg+xml">
+  <link rel="stylesheet" href="{{ url_for('static', path='style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', path='comic.css') }}">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div class="halftone" aria-hidden="true"></div>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="午餐热力番首页">
+      <span class="brand-mark" aria-hidden="true">午</span>
+      <span><strong>午餐热力番</strong><small>THE LUNCH BATTLE!</small></span>
+    </a>
+    <div class="live-pill"><i></i><span>每日开战</span><strong id="windowLabel">{{ state.start }}—{{ state.end }}</strong></div>
+  </header>
+
+  <main id="main">
+    {% if state.test_mode %}
+    <aside class="test-banner" role="status"><span><b>测试模式</b> · 使用独立数据库，全天开放；重开只清除测试数据库中的今日结果。</span><button id="resetTestRound" type="button">重开今天的测试</button></aside>
+    {% endif %}
+    <section class="hero">
+      <div class="hero-copy">
+        <span class="chapter">特别报道　 /　 OFFICE LUNCH NEWS　 /　 NO.01</span>
+        <h1>今天，<br><em>谁先吃上饭？</em></h1>
+        <p>饭盒已就位，微波炉已预热。<br>你的午饭命运，即将揭晓！</p>
+        <div class="stats" aria-label="抽签统计">
+          <div><strong id="remainingStat">{{ state.remaining }}</strong><span>待抽选手</span></div>
+          <div><strong id="drawnStat">{{ state.drawn }}</strong><span>已出场</span></div>
+          <div><strong id="timeStat">--:--</strong><span>服务器时间</span></div>
+        </div>
+      </div>
+
+      <div class="hero-art" aria-label="漫画风格的命运微波炉插画">
+        <div class="speed-lines" aria-hidden="true"></div>
+        <div class="speech">开饭<br><b>冲冲冲!</b></div>
+        <svg class="character" viewBox="0 0 500 360" role="img" aria-label="准备热饭的红色微波炉">
+          <g stroke="#22201e" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"><path fill="#22201e" d="M92 265h33v34H92zM358 265h33v34h-33z"/><rect x="49" y="75" width="402" height="211" rx="25" fill="#fb5b51"/><rect x="69" y="94" width="269" height="171" rx="14" fill="#fff5c7"/><rect x="85" y="109" width="237" height="141" rx="8" fill="#77d8dc"/><path d="M101 217l90-92M135 234l100-109" stroke="#e7ffff" stroke-width="12" opacity=".8"/><rect x="357" y="96" width="72" height="48" rx="5" fill="#29242a"/><path d="M370 120h10m12 0h23" stroke="#ffe853" stroke-width="6"/><circle cx="393" cy="186" r="24" fill="#ffe853"/><path d="M393 173v12l9 8" fill="none"/><circle cx="393" cy="239" r="11" fill="#fff5c7"/><path d="M154 202q5-33 50-33t50 33z" fill="#fff5c7"/><path d="M151 202h106l-11 18h-84z" fill="#ffe853"/><path d="M185 162c-16-12 9-18-3-32M213 160c-14-12 9-17-1-30" fill="none" stroke="#fff" stroke-width="7"/></g><path d="M57 54l-12-17M81 45 76 24M424 54l13-17" fill="none" stroke="#22201e" stroke-width="7" stroke-linecap="round"/>
+        </svg>
+        <span class="art-label">命运微波炉 <b>LUCKY!</b></span>
+        <span class="spark s1">✦</span><span class="spark s2">✦</span>
+      </div>
+    </section>
+
+    <div class="news-strip" aria-hidden="true"><strong>BREAKING NEWS</strong><span>午休时间到！　 ✦　 今天的饭，今天热！　 ✦　 好饭不怕排队，就怕没排上！</span></div>
+    <section class="dashboard" aria-label="午餐抽签">
+      <article class="draw-card card">
+        <div class="card-heading"><span class="number">01</span><div><small>LUCKY DRAW / 命运时刻</small><h2>谁是下一个幸运儿？</h2><p>按下按钮，随机抽出一位加热选手！</p></div></div>
+        <div id="drawState" class="draw-state" aria-live="polite">
+          <div class="stage-label">THE NEXT ONE IS...</div><div class="stage-face" aria-hidden="true">?</div>
+          <p id="drawHint">微波炉已经迫不及待了！</p>
+        </div>
+        <button id="drawButton" class="primary-button" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
+          <span>决定午饭命运</span>
+        </button>
+        <p class="rule"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Zm0-14v5l3 2"/></svg>同一 IP 可连续抽取 · 每人当天仅中签一次</p>
+        <p class="rule">近 6 天内避免连续两次第一或最后；抽奖期间仍可加入人员</p>
+        <p class="rule">在符合规则的选手中，近期排名靠后的抽中机会略高；没有历史记录使用中间权重</p>
+      </article>
+
+      <article class="pool-card card">
+        <div class="card-heading"><span class="number blue">02</span><div><small>JOIN THE BATTLE / 全员集合</small><h2>参战名单 <em>+1</em></h2><p>今天谁带饭了？快把名字报上来！</p></div></div>
+        <form id="joinForm">
+          <label for="name">选手名字</label>
+          <div class="input-row"><input id="name" name="name" maxlength="24" placeholder="输入你的大名" autocomplete="off" required><button type="submit">加入战局 →</button></div>
+          <span class="helper">最多 24 个字符，不可重复添加</span>
+        </form>
+        <div class="pool-summary"><span>参战选手</span><strong><b id="poolCount">{{ state.total }}</b> 人</strong></div>
+        <div id="participantList" class="chips" aria-live="polite"></div>
+      </article>
+
+      <article class="rank-card card">
+        <div class="rank-header">
+          <div class="card-heading"><span class="number yellow">03</span><div><small>TODAY'S RESULTS / 特别报道</small><h2>今日加热战报</h2><p>先抽先热，排名实时更新！</p></div></div>
+          <span class="updated">● 实时战况</span>
+        </div>
+        <ol id="rankingList" class="ranking" aria-live="polite"></ol>
+      </article>
+    </section>
+    <footer class="footer"><span>午餐热力番　✦　今天也要好好吃饭！</span><span>THE END? TO BE CONTINUED...</span></footer>
+  </main>
+
+  <div id="resultModal" class="modal" hidden>
+    <div class="modal-backdrop"></div>
+    <section class="result-panel" role="dialog" aria-modal="true" aria-labelledby="resultTitle">
+      <div class="confetti" aria-hidden="true"></div>
+      <span class="result-kicker">EXTRA! EXTRA! / 抽签结果</span>
+      <h2 id="resultTitle">恭喜抢占<br>微波炉！</h2>
+      <strong id="winnerName">—</strong>
+      <p>今日第 <b id="winnerRank">—</b> 位加热，记得带上饭盒！</p>
+      <button id="closeModal" type="button">收到，继续抽！ →</button>
+    </section>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script>window.INITIAL_STATE = {{ state | tojson }};</script>
+  <script src="{{ url_for('static', path='app.js') }}" defer></script>
+</body>
+</html>
