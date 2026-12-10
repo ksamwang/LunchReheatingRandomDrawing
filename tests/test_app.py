@@ -108,6 +108,7 @@ def test_late_join_conflict_requires_explicit_current_override(tmp_path):
         )
         # Newcomer joined after this earlier day's closing time.
         connection.execute("UPDATE participants SET created_at = '2026-09-05T12:00:00+08:00' WHERE name = '新同事'")
+        connection.execute("UPDATE participant_periods SET started_at = '2026-09-05T12:00:00+08:00' WHERE participant_id = 3")
         connection.executemany(
             "INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (?, 'test', '2026-09-06', '2026-09-06T12:00:00+08:00')",
             [(2,), (3,)],
@@ -213,3 +214,81 @@ def test_test_mode_copies_and_resets_without_touching_formal_data(tmp_path):
     assert test_client.post('/api/draw').status_code == 200
     with sqlite3.connect(formal_path) as connection:
         assert connection.execute('SELECT COUNT(*) FROM draws').fetchone()[0] == 1
+
+
+def test_remove_and_restore_preserves_today_and_identity(tmp_path):
+    client, module = make_client(tmp_path)
+    module.now_local = lambda: datetime(2026, 9, 5, 12, 0, tzinfo=ZoneInfo('Asia/Shanghai'))
+    client.post('/api/participants', data={'name': '甲'})
+    client.post('/api/participants', data={'name': '乙'})
+    winner = client.post('/api/draw').json()['winner']['name']
+    state = client.get('/api/state').json()
+    drawn = next(p for p in state['participants'] if p['name'] == winner)
+    remaining = next(p for p in state['participants'] if p['name'] != winner)
+    state = client.delete(f"/api/participants/{drawn['id']}").json()['state']
+    assert state['drawn'] == 1 and state['ranking'][0]['name'] == winner
+    assert state['total'] == 1 and state['remaining'] == 1
+    assert client.delete(f"/api/participants/{drawn['id']}").status_code == 404
+    assert client.post('/api/participants', data={'name': winner}).status_code == 201
+    state = client.get('/api/state').json()
+    assert next(p for p in state['participants'] if p['name'] == winner)['id'] == drawn['id']
+    assert state['remaining'] == 1
+    assert client.delete(f"/api/participants/{remaining['id']}").status_code == 200
+    assert client.get('/api/state').json()['remaining'] == 0
+    assert client.post('/api/draw').status_code == 409
+    assert client.post('/api/participants', data={'name': winner}).status_code == 409
+    module.now_local = lambda: datetime(2026, 9, 6, 12, 0, tzinfo=ZoneInfo('Asia/Shanghai'))
+    state = client.get('/api/state').json()
+    assert state['total'] == 1 and state['remaining'] == 1
+    assert client.post('/api/participants', data={'name': remaining['name']}).status_code == 201
+    assert client.get('/api/state').json()['remaining'] == 2
+
+
+def test_membership_periods_preserve_historical_completeness(tmp_path):
+    client, module = make_client(tmp_path)
+    zone = ZoneInfo('Asia/Shanghai')
+    module.now_local = lambda: datetime(2026, 9, 5, 10, 0, tzinfo=zone)
+    for name in ('甲', '乙', '丙'):
+        client.post('/api/participants', data={'name': name})
+    # 甲 and 乙 draw; 丙 leaves before closing without a draw.
+    with module.db() as connection:
+        connection.execute("INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (1, 'test', '2026-09-05', '2026-09-05T11:00:00+08:00')")
+        connection.execute("INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (2, 'test', '2026-09-05', '2026-09-05T11:01:00+08:00')")
+        connection.commit()
+    module.now_local = lambda: datetime(2026, 9, 5, 12, 0, tzinfo=zone)
+    assert client.delete('/api/participants/2').status_code == 200  # Drawn person remains in ranking.
+    assert client.delete('/api/participants/3').status_code == 200
+    module.now_local = lambda: datetime(2026, 9, 6, 10, 0, tzinfo=zone)
+    with module.db() as connection:
+        assert module.recent_restrictions(connection, module.now_local()) == ({1}, {2})
+    assert client.post('/api/participants', data={'name': '乙'}).status_code == 201
+    assert client.post('/api/participants', data={'name': '丙'}).status_code == 201
+    with module.db() as connection:
+        appearances = module.recent_appearances(connection, module.now_local())
+        assert module.recent_restrictions(connection, module.now_local()) == ({1}, {2})
+        assert module.history_weights([{'id': 1}, {'id': 2}, {'id': 3}], appearances) == [1.0, 2.0, 1.5]
+    # A second day where an active person was not drawn remains incomplete.
+    with module.db() as connection:
+        connection.execute("INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (1, 'test', '2026-09-06', '2026-09-06T11:00:00+08:00')")
+        connection.commit()
+    module.now_local = lambda: datetime(2026, 9, 7, 10, 0, tzinfo=zone)
+    with module.db() as connection:
+        assert module.recent_restrictions(connection, module.now_local()) == ({1}, {2})
+
+
+def test_old_database_migration_is_idempotent(tmp_path):
+    path = tmp_path / 'test.db'
+    with sqlite3.connect(path) as connection:
+        connection.executescript("""
+            CREATE TABLE participants (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE, created_at TEXT NOT NULL);
+            CREATE TABLE draws (id INTEGER PRIMARY KEY AUTOINCREMENT, participant_id INTEGER NOT NULL, drawer_ip TEXT NOT NULL, draw_date TEXT NOT NULL, drawn_at TEXT NOT NULL, FOREIGN KEY(participant_id) REFERENCES participants(id), UNIQUE(participant_id, draw_date));
+            INSERT INTO participants VALUES (7, '甲', '2026-09-01T10:00:00+08:00');
+            INSERT INTO draws VALUES (9, 7, 'test', '2026-09-04', '2026-09-04T12:00:00+08:00');
+        """)
+    client, module = make_client(tmp_path)
+    module.init_db()
+    with module.db() as connection:
+        assert tuple(connection.execute('SELECT participant_id, started_at, ended_at FROM participant_periods').fetchone()) == (7, '2026-09-01T10:00:00+08:00', None)
+        assert connection.execute('SELECT COUNT(*) FROM participant_periods').fetchone()[0] == 1
+        assert connection.execute('SELECT id FROM draws').fetchone()[0] == 9
+    assert client.get('/api/state').json()['total'] == 1

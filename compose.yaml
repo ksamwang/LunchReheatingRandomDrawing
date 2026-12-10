@@ -1,0 +1,19 @@
+services:
+  app:
+    build:
+      context: ${LUNCH_SOURCE_DIR:-.}
+    restart: unless-stopped
+    ports:
+      - "${LUNCH_BIND_IP:-127.0.0.1}:8000:8000"
+    environment:
+      APP_TIMEZONE: Asia/Shanghai
+      DRAW_START: "11:30"
+      DRAW_END: "12:00"
+      DATABASE_PATH: /data/lunch_draw.db
+      LUNCH_TEST_MODE: "false"
+      TRUST_PROXY_HEADERS: "false"
+    volumes:
+      - lunch_draw_data:/data
+
+volumes:
+  lunch_draw_data:

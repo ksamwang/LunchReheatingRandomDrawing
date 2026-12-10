@@ -72,6 +72,29 @@ def init_db() -> None:
             );
             """
         )
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS participant_periods (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                participant_id INTEGER NOT NULL REFERENCES participants(id),
+                started_at TEXT NOT NULL,
+                ended_at TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS participant_one_active_period
+                ON participant_periods(participant_id) WHERE ended_at IS NULL;
+            CREATE TRIGGER IF NOT EXISTS participant_initial_period
+            AFTER INSERT ON participants
+            BEGIN
+                INSERT INTO participant_periods(participant_id, started_at)
+                VALUES (NEW.id, NEW.created_at);
+            END;
+            INSERT INTO participant_periods(participant_id, started_at)
+            SELECT p.id, p.created_at FROM participants p
+            WHERE NOT EXISTS (
+                SELECT 1 FROM participant_periods pp WHERE pp.participant_id = p.id
+            );
+            """
+        )
         draw_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(draws)").fetchall()
         }
@@ -167,7 +190,9 @@ def read_state(ip: str, draw_date: str | None = None) -> dict:
         participants = connection.execute(
             "SELECT p.id, p.name, p.created_at, d.id AS draw_id "
             "FROM participants p LEFT JOIN draws d "
-            "ON d.participant_id = p.id AND d.draw_date = ? ORDER BY p.id DESC",
+            "ON d.participant_id = p.id AND d.draw_date = ? "
+            "WHERE EXISTS (SELECT 1 FROM participant_periods pp "
+            "WHERE pp.participant_id = p.id AND pp.ended_at IS NULL) ORDER BY p.id DESC",
             (draw_date,),
         ).fetchall()
         ranking = connection.execute(
@@ -214,7 +239,9 @@ def recent_appearances(connection: sqlite3.Connection, today: datetime) -> dict[
         "WHERE draw_date >= ? AND draw_date < ? ORDER BY draw_date, id",
         (first_day, today_str),
     ).fetchall()
-    participants = connection.execute("SELECT id, created_at FROM participants").fetchall()
+    periods = connection.execute(
+        "SELECT participant_id, started_at, ended_at FROM participant_periods"
+    ).fetchall()
     days: dict[str, list[int]] = {}
     for row in rows:
         days.setdefault(row["draw_date"], []).append(row["participant_id"])
@@ -228,13 +255,16 @@ def recent_appearances(connection: sqlite3.Connection, today: datetime) -> dict[
         if today <= deadline:
             continue
         try:
-            eligible = set()
-            for participant in participants:
-                created = datetime.fromisoformat(participant["created_at"])
-                if created.tzinfo is None:
-                    created = created.replace(tzinfo=TIMEZONE)
-                if created.astimezone(TIMEZONE) <= deadline:
-                    eligible.add(participant["id"])
+            eligible = set(ordered)
+            for period in periods:
+                started = datetime.fromisoformat(period["started_at"])
+                ended = datetime.fromisoformat(period["ended_at"]) if period["ended_at"] else None
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=TIMEZONE)
+                if ended is not None and ended.tzinfo is None:
+                    ended = ended.replace(tzinfo=TIMEZONE)
+                if started <= deadline and (ended is None or ended > deadline):
+                    eligible.add(period["participant_id"])
         except ValueError:
             # Do not treat a possibly incomplete historical day as completed.
             continue
@@ -314,14 +344,52 @@ def add_participant(request: Request, name: str = Form(...)):
         raise HTTPException(422, "名字最多 24 个字符")
     try:
         with db() as connection:
-            connection.execute(
-                "INSERT INTO participants(name, created_at) VALUES (?, ?)",
-                (cleaned, now_local().isoformat()),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            person = connection.execute(
+                "SELECT id, name FROM participants WHERE name = ?", (cleaned,)
+            ).fetchone()
+            if person:
+                active = connection.execute(
+                    "SELECT 1 FROM participant_periods WHERE participant_id = ? AND ended_at IS NULL",
+                    (person["id"],),
+                ).fetchone()
+                if active:
+                    raise HTTPException(409, "这个名字已经在候选池里啦")
+                connection.execute(
+                    "INSERT INTO participant_periods(participant_id, started_at) VALUES (?, ?)",
+                    (person["id"], now_local().isoformat()),
+                )
+                message = f"{person['name']} 已重新加入候选池"
+            else:
+                connection.execute(
+                    "INSERT INTO participants(name, created_at) VALUES (?, ?)",
+                    (cleaned, now_local().isoformat()),
+                )
+                message = f"{cleaned} 已加入候选池"
             connection.commit()
     except sqlite3.IntegrityError:
         raise HTTPException(409, "这个名字已经在候选池里啦") from None
-    return {"message": f"{cleaned} 已加入候选池", "state": public_state(request)}
+    return {"message": message, "state": public_state(request)}
+
+
+@app.delete("/api/participants/{participant_id}")
+def remove_participant(participant_id: int, request: Request):
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        person = connection.execute(
+            "SELECT p.name FROM participants p JOIN participant_periods pp "
+            "ON pp.participant_id = p.id AND pp.ended_at IS NULL WHERE p.id = ?",
+            (participant_id,),
+        ).fetchone()
+        if not person:
+            raise HTTPException(404, "选手不存在或已移除")
+        connection.execute(
+            "UPDATE participant_periods SET ended_at = ? "
+            "WHERE participant_id = ? AND ended_at IS NULL",
+            (now_local().isoformat(), participant_id),
+        )
+        connection.commit()
+    return {"message": f"{person['name']} 已移出参战名单", "state": public_state(request)}
 
 
 @app.post("/api/draw")
@@ -338,7 +406,8 @@ def draw(request: Request, override_token: str = Form(default="")):
             candidates = connection.execute(
                 "SELECT p.id, p.name FROM participants p "
                 "LEFT JOIN draws d ON d.participant_id = p.id AND d.draw_date = ? "
-                "WHERE d.id IS NULL",
+                "WHERE d.id IS NULL AND EXISTS (SELECT 1 FROM participant_periods pp "
+                "WHERE pp.participant_id = p.id AND pp.ended_at IS NULL)",
                 (draw_date,),
             ).fetchall()
             if not candidates:

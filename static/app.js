@@ -3,6 +3,7 @@ let state = window.INITIAL_STATE;
 let toastTimer;
 let serverOffset = Date.parse(state.server_time) - Date.now();
 let drawPending = false;
+let removePending = false;
 let previousFocus;
 
 function escapeHtml(value) {
@@ -38,9 +39,35 @@ function render(next) {
   $('#poolCount').textContent = state.total;
 
   const chips = $('#participantList');
-  chips.innerHTML = state.participants.length
-    ? state.participants.map((person) => `<span class="chip ${person.draw_id ? 'drawn' : ''}">${escapeHtml(person.name)}${person.draw_id ? '<i>已抽中</i>' : ''}</span>`).join('')
-    : '<p class="empty">名单还是空的，快拉第一位选手入场！</p>';
+  chips.replaceChildren();
+  if (!state.participants.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty';
+    empty.textContent = '名单还是空的，快拉第一位选手入场！';
+    chips.append(empty);
+  }
+  for (const person of state.participants) {
+    const chip = document.createElement('span');
+    chip.className = `chip ${person.draw_id ? 'drawn' : ''}`;
+    const name = document.createElement('span');
+    name.textContent = person.name;
+    chip.append(name);
+    if (person.draw_id) {
+      const badge = document.createElement('i');
+      badge.textContent = '已抽中';
+      chip.append(badge);
+    }
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'remove-participant';
+    remove.textContent = '×';
+    remove.setAttribute('aria-label', `移除 ${person.name}`);
+    remove.title = `移除 ${person.name}`;
+    remove.disabled = removePending;
+    remove.addEventListener('click', () => removeParticipant(person));
+    chip.append(remove);
+    chips.append(chip);
+  }
 
   const ranking = $('#rankingList');
   ranking.innerHTML = state.ranking.length
@@ -49,7 +76,7 @@ function render(next) {
 
   const button = $('#drawButton');
   let hint = '微波炉已经迫不及待了！';
-  button.disabled = drawPending;
+  button.disabled = drawPending || removePending;
   button.querySelector('span').textContent = drawPending ? '命运洗牌中…' : '决定午饭命运';
   if (!state.is_open) {
     button.disabled = true;
@@ -85,6 +112,25 @@ function closeResult() {
   else $('#name').focus();
 }
 
+async function removeParticipant(person) {
+  if (removePending || drawPending) return;
+  const rankingNote = person.draw_id ? '今天已公布的排名仍会保留。' : '今天将不再参与抽签。';
+  if (!window.confirm(`确定长期移除「${person.name}」？${rankingNote}\n历史记录会保留，可以通过重新输入名字恢复。`)) return;
+  removePending = true;
+  render(state);
+  try {
+    const payload = await api(`/api/participants/${person.id}`, { method: 'DELETE' });
+    render(payload.state);
+    showToast(payload.message);
+  } catch (error) {
+    showToast(error.message, 'error');
+    try { render(await api('/api/state')); } catch (_) { /* keep current state */ }
+  } finally {
+    removePending = false;
+    render(state);
+  }
+}
+
 $('#joinForm').addEventListener('submit', async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
@@ -102,7 +148,7 @@ $('#joinForm').addEventListener('submit', async (event) => {
 });
 
 $('#drawButton').addEventListener('click', async () => {
-  if (drawPending) return;
+  if (drawPending || removePending) return;
   drawPending = true;
   const button = $('#drawButton');
   button.disabled = true;
@@ -157,6 +203,6 @@ render(state);
 updateClock();
 setInterval(updateClock, 1000);
 setInterval(async () => {
-  if (drawPending) return;
-  try { const next = await api('/api/state'); if (!drawPending) render(next); } catch (_) { /* keep current UI on transient errors */ }
+  if (drawPending || removePending) return;
+  try { const next = await api('/api/state'); if (!drawPending && !removePending) render(next); } catch (_) { /* keep current UI on transient errors */ }
 }, 10000);
