@@ -229,10 +229,12 @@ def public_state(request: Request) -> dict:
 def recent_appearances(connection: sqlite3.Connection, today: datetime) -> dict[int, list[tuple[bool, bool, float]]]:
     """Return first/last flags and relative positions for completed past rounds.
 
-    The six-calendar-day window includes today. A historical day is complete
-    only if every participant who had joined by that day's closing time was drawn.
+    Only completed days from this week's Monday through the day before today
+    count. Sunday has no historical restrictions or weights.
     """
-    first_day = (today.date() - timedelta(days=5)).isoformat()
+    if today.weekday() == 6:
+        return {}
+    first_day = (today.date() - timedelta(days=today.weekday())).isoformat()
     today_str = today.date().isoformat()
     rows = connection.execute(
         "SELECT participant_id, draw_date FROM draws "
@@ -417,23 +419,27 @@ def draw(request: Request, override_token: str = Form(default="")):
             drawn_count = connection.execute(
                 "SELECT COUNT(*) FROM draws WHERE draw_date = ?", (draw_date,)
             ).fetchone()[0]
-            appearances = recent_appearances(connection, drawn_at)
-            first_blocked = {pid for pid, ranks in appearances.items() if ranks[-1][0]}
-            last_blocked = {pid for pid, ranks in appearances.items() if ranks[-1][1]}
-            eligible = safe_candidates(candidates, drawn_count, first_blocked, last_blocked)
-            if not eligible:
-                token = conflict_token(draw_date, candidates, drawn_count, first_blocked, last_blocked)
-                if override_token != token:
-                    connection.rollback()
-                    raise HTTPException(409, {
-                        "code": "ranking_constraint_conflict",
-                        "message": "当前剩余名单无法同时满足连续排名限制。可以先添加人员，或确认仅本次放宽限制。",
-                        "override_token": token,
-                    })
-                eligible = candidates
-            winner = random.SystemRandom().choices(
-                eligible, weights=history_weights(eligible, appearances), k=1
-            )[0]
+            if drawn_at.weekday() == 6:
+                # Sunday is a uniform draw without weekly ranking restrictions.
+                winner = random.SystemRandom().choice(candidates)
+            else:
+                appearances = recent_appearances(connection, drawn_at)
+                first_blocked = {pid for pid, ranks in appearances.items() if ranks[-1][0]}
+                last_blocked = {pid for pid, ranks in appearances.items() if ranks[-1][1]}
+                eligible = safe_candidates(candidates, drawn_count, first_blocked, last_blocked)
+                if not eligible:
+                    token = conflict_token(draw_date, candidates, drawn_count, first_blocked, last_blocked)
+                    if override_token != token:
+                        connection.rollback()
+                        raise HTTPException(409, {
+                            "code": "ranking_constraint_conflict",
+                            "message": "当前剩余名单无法同时满足连续排名限制。可以先添加人员，或确认仅本次放宽限制。",
+                            "override_token": token,
+                        })
+                    eligible = candidates
+                winner = random.SystemRandom().choices(
+                    eligible, weights=history_weights(eligible, appearances), k=1
+                )[0]
             connection.execute(
                 "INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) "
                 "VALUES (?, ?, ?, ?)",

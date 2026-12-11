@@ -1,0 +1,24 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "lunch-draw-dev",
+      "runtimeExecutable": "/usr/bin/env",
+      "runtimeArgs": [
+        "LUNCH_TEST_MODE=true",
+        "DATABASE_PATH=/tmp/lunch-draw-preview-production.db",
+        "TEST_DATABASE_PATH=/tmp/lunch-draw-preview-test.db",
+        ".venv/bin/python",
+        "-m",
+        "uvicorn",
+        "app:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8765",
+        "--reload"
+      ],
+      "port": 8765
+    }
+  ]
+}

@@ -91,26 +91,18 @@ def test_late_join_conflict_requires_explicit_current_override(tmp_path):
     assert client.post("/api/participants", data={"name": "新同事"}).status_code == 201
     assert client.post("/api/draw").json()["winner"]["name"] == "新同事"
 
-    # On the next day, a single remaining previously-last participant conflicts.
-    module.now_local = lambda: datetime(2026, 9, 6, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    # The same constraints are tested on a weekday rather than Sunday.
+    module.now_local = lambda: datetime(2026, 9, 4, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
     with sqlite3.connect(module.DB_PATH) as connection:
-        connection.execute("DELETE FROM draws WHERE draw_date = '2026-09-05'")
+        connection.execute("DELETE FROM draws WHERE draw_date IN ('2026-09-03', '2026-09-04', '2026-09-05')")
+        connection.execute("UPDATE participants SET created_at = '2026-09-03T12:00:00+08:00' WHERE name = '新同事'")
+        connection.execute("UPDATE participant_periods SET started_at = '2026-09-03T12:00:00+08:00' WHERE participant_id = 3")
         connection.executemany(
-            "INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (?, 'test', '2026-09-05', '2026-09-05T12:00:00+08:00')",
+            "INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (?, 'test', '2026-09-03', '2026-09-03T12:00:00+08:00')",
             [(2,), (3,), (1,)],
         )
-    # Two recorded completed days have 甲 as last.
-    with sqlite3.connect(module.DB_PATH) as connection:
-        connection.execute("DELETE FROM draws WHERE draw_date = '2026-09-04'")
         connection.executemany(
             "INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (?, 'test', '2026-09-04', '2026-09-04T12:00:00+08:00')",
-            [(2,), (1,)],
-        )
-        # Newcomer joined after this earlier day's closing time.
-        connection.execute("UPDATE participants SET created_at = '2026-09-05T12:00:00+08:00' WHERE name = '新同事'")
-        connection.execute("UPDATE participant_periods SET started_at = '2026-09-05T12:00:00+08:00' WHERE participant_id = 3")
-        connection.executemany(
-            "INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (?, 'test', '2026-09-06', '2026-09-06T12:00:00+08:00')",
             [(2,), (3,)],
         )
     conflict = client.post('/api/draw')
@@ -139,19 +131,44 @@ def test_incomplete_days_and_dates_outside_window_are_not_counted(tmp_path):
     assert client.get('/api/state').json()['remaining'] == 2
 
 
-def test_six_day_window_includes_today_and_five_previous_dates(tmp_path):
+def test_weekly_boundaries_exclude_previous_week_and_sunday(tmp_path):
     client, module = make_client(tmp_path)
-    module.now_local = lambda: datetime(2026, 9, 10, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    zone = ZoneInfo("Asia/Shanghai")
+    seed_history(module, ["甲", "乙"], [
+        ("2026-09-05", ["甲", "乙"]),  # Previous Saturday.
+        ("2026-09-06", ["乙", "甲"]),  # Previous Sunday.
+        ("2026-09-07", ["甲", "乙"]),  # This Monday.
+    ])
+    for day, expected in [(7, (set(), set())), (8, ({1}, {2})),
+                          (12, ({1}, {2})), (13, (set(), set())),
+                          (14, (set(), set()))]:
+        with module.db() as connection:
+            result = module.recent_restrictions(connection, datetime(2026, 9, day, 12, 0, tzinfo=zone))
+        assert result == expected
+
+
+def test_sunday_is_uniform_and_ignores_history(tmp_path, monkeypatch):
+    client, module = make_client(tmp_path)
+    module.now_local = lambda: datetime(2026, 9, 6, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
     seed_history(module, ["甲", "乙"], [("2026-09-05", ["甲", "乙"])])
+    seen = []
+
+    class FakeRandom:
+        def choice(self, candidates):
+            seen.append([person['name'] for person in candidates])
+            return next((person for person in candidates if person['name'] == '甲'), candidates[0])
+
+    monkeypatch.setattr(module.random, 'SystemRandom', FakeRandom)
+    assert client.post('/api/draw').json()['winner']['name'] == '甲'
+    assert client.post('/api/draw').json()['winner']['name'] == '乙'
+    assert set(seen[0]) == {'甲', '乙'}
+    assert seen[1] == ['乙']
+    assert client.post('/api/draw').status_code == 409
+    state = client.get('/api/state').json()
+    assert [entry['name'] for entry in state['ranking']] == ['甲', '乙']
+    module.now_local = lambda: datetime(2026, 9, 7, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
     with module.db() as connection:
-        first, last = module.recent_restrictions(connection, module.now_local())
-    assert first == {1}
-    assert last == {2}
-    module.now_local = lambda: datetime(2026, 9, 11, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
-    with module.db() as connection:
-        first, last = module.recent_restrictions(connection, module.now_local())
-    assert first == set()
-    assert last == set()
+        assert module.recent_appearances(connection, module.now_local()) == {}
 
 
 def test_weights_use_relative_positions_and_neutral_newcomers(tmp_path):
@@ -247,18 +264,18 @@ def test_remove_and_restore_preserves_today_and_identity(tmp_path):
 def test_membership_periods_preserve_historical_completeness(tmp_path):
     client, module = make_client(tmp_path)
     zone = ZoneInfo('Asia/Shanghai')
-    module.now_local = lambda: datetime(2026, 9, 5, 10, 0, tzinfo=zone)
+    module.now_local = lambda: datetime(2026, 9, 2, 10, 0, tzinfo=zone)
     for name in ('甲', '乙', '丙'):
         client.post('/api/participants', data={'name': name})
     # 甲 and 乙 draw; 丙 leaves before closing without a draw.
     with module.db() as connection:
-        connection.execute("INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (1, 'test', '2026-09-05', '2026-09-05T11:00:00+08:00')")
-        connection.execute("INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (2, 'test', '2026-09-05', '2026-09-05T11:01:00+08:00')")
+        connection.execute("INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (1, 'test', '2026-09-02', '2026-09-02T11:00:00+08:00')")
+        connection.execute("INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (2, 'test', '2026-09-02', '2026-09-02T11:01:00+08:00')")
         connection.commit()
-    module.now_local = lambda: datetime(2026, 9, 5, 12, 0, tzinfo=zone)
+    module.now_local = lambda: datetime(2026, 9, 2, 12, 0, tzinfo=zone)
     assert client.delete('/api/participants/2').status_code == 200  # Drawn person remains in ranking.
     assert client.delete('/api/participants/3').status_code == 200
-    module.now_local = lambda: datetime(2026, 9, 6, 10, 0, tzinfo=zone)
+    module.now_local = lambda: datetime(2026, 9, 3, 10, 0, tzinfo=zone)
     with module.db() as connection:
         assert module.recent_restrictions(connection, module.now_local()) == ({1}, {2})
     assert client.post('/api/participants', data={'name': '乙'}).status_code == 201
@@ -269,9 +286,9 @@ def test_membership_periods_preserve_historical_completeness(tmp_path):
         assert module.history_weights([{'id': 1}, {'id': 2}, {'id': 3}], appearances) == [1.0, 2.0, 1.5]
     # A second day where an active person was not drawn remains incomplete.
     with module.db() as connection:
-        connection.execute("INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (1, 'test', '2026-09-06', '2026-09-06T11:00:00+08:00')")
+        connection.execute("INSERT INTO draws(participant_id, drawer_ip, draw_date, drawn_at) VALUES (1, 'test', '2026-09-03', '2026-09-03T11:00:00+08:00')")
         connection.commit()
-    module.now_local = lambda: datetime(2026, 9, 7, 10, 0, tzinfo=zone)
+    module.now_local = lambda: datetime(2026, 9, 4, 10, 0, tzinfo=zone)
     with module.db() as connection:
         assert module.recent_restrictions(connection, module.now_local()) == ({1}, {2})
 
